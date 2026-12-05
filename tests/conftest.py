@@ -108,7 +108,7 @@ def setup_test_db():
 
     if user and password:
         os.environ["DATABASE_URL"] = (
-            f"postgresql://{user}:{password}@{host}:5432/{TEST_DB}"
+            f"postgresql://{user}:{password}@{host}:{os.getenv("PGPORT", "5432")}/{TEST_DB}"
         )
     else:
         # Termux default: socket auth, no password in URL

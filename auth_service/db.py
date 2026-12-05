@@ -1,4 +1,5 @@
 """PostgreSQL connection helpers using pg8000 (pure Python)."""
+import hashlib
 import os
 from contextlib import contextmanager
 from typing import Iterator
@@ -50,8 +51,8 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_refresh_tokens_token ON refresh_tokens(token);
-CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id ON refresh_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens(expires_at);
 """
 
 
@@ -65,22 +66,29 @@ def init_schema() -> None:
 
 # ---------------------------------------------------------------------------
 # Refresh token operations
+# Tokens are stored as SHA-256 digests: a DB leak must not yield usable tokens.
+# (The `token` column now holds the digest.)
 # ---------------------------------------------------------------------------
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
 
 def store_refresh_token(conn, user_id: int, token: str, expires_at) -> None:
     conn.run(
         "INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (:uid, :tok, :exp)",
         uid=user_id,
-        tok=token,
+        tok=_digest(token),
         exp=expires_at,
     )
 
 
-def find_refresh_token(conn, token: str):
-    """Return (id, user_id, expires_at) or None."""
+def consume_refresh_token(conn, token: str):
+    """Atomically delete a refresh token and return (user_id, expires_at),
+    or None if it does not exist. Two concurrent callers cannot both win."""
     rows = conn.run(
-        "SELECT id, user_id, expires_at FROM refresh_tokens WHERE token = :tok",
-        tok=token,
+        "DELETE FROM refresh_tokens WHERE token = :tok RETURNING user_id, expires_at",
+        tok=_digest(token),
     )
     return rows[0] if rows else None
 
@@ -89,15 +97,19 @@ def revoke_refresh_token(conn, token: str) -> int:
     """Delete a refresh token. Returns number of rows affected."""
     rows = conn.run(
         "DELETE FROM refresh_tokens WHERE token = :tok RETURNING id",
-        tok=token,
+        tok=_digest(token),
     )
     return len(rows)
 
 
 def revoke_all_user_tokens(conn, user_id: int) -> int:
-    """Revoke every refresh token for a user."""
     rows = conn.run(
         "DELETE FROM refresh_tokens WHERE user_id = :uid RETURNING id",
         uid=user_id,
     )
+    return len(rows)
+
+
+def purge_expired_tokens(conn) -> int:
+    rows = conn.run("DELETE FROM refresh_tokens WHERE expires_at < NOW() RETURNING id")
     return len(rows)

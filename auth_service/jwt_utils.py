@@ -1,8 +1,4 @@
-"""Minimal JWT implementation using only Python stdlib.
-
-Implements HS256 JWT signing and verification. No external dependencies.
-This is intentionally simple and auditable.
-"""
+"""Minimal HS256 JWT implementation using only the Python stdlib."""
 import base64
 import hashlib
 import hmac
@@ -35,9 +31,7 @@ def create_token(payload: dict[str, Any], secret: str, expires_in_seconds: int) 
     body_b64 = _b64url_encode(json.dumps(body, separators=(",", ":")).encode())
 
     signing_input = f"{header_b64}.{body_b64}".encode("ascii")
-    signature = _sign(signing_input, secret)
-    signature_b64 = _b64url_encode(signature)
-
+    signature_b64 = _b64url_encode(_sign(signing_input, secret))
     return f"{header_b64}.{body_b64}.{signature_b64}"
 
 
@@ -51,16 +45,26 @@ def verify_token(token: str, secret: str) -> dict[str, Any]:
         raise ValueError("malformed token")
 
     header_b64, body_b64, signature_b64 = parts
-    signing_input = f"{header_b64}.{body_b64}".encode("ascii")
-    expected_sig = _sign(signing_input, secret)
+    try:
+        signing_input = f"{header_b64}.{body_b64}".encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("malformed token") from exc
 
     try:
         provided_sig = _b64url_decode(signature_b64)
     except Exception as exc:
         raise ValueError("bad signature encoding") from exc
 
-    if not hmac.compare_digest(expected_sig, provided_sig):
+    if not hmac.compare_digest(_sign(signing_input, secret), provided_sig):
         raise ValueError("invalid signature")
+
+    # Signature is valid, so the header is ours. Still require the expected alg.
+    try:
+        header = json.loads(_b64url_decode(header_b64))
+    except Exception as exc:
+        raise ValueError("bad header encoding") from exc
+    if not isinstance(header, dict) or header.get("alg") != "HS256":
+        raise ValueError("unsupported algorithm")
 
     try:
         payload = json.loads(_b64url_decode(body_b64))
@@ -73,11 +77,14 @@ def verify_token(token: str, secret: str) -> dict[str, Any]:
     if "exp" not in payload:
         raise ValueError("missing exp claim")
 
+    # Parse first, compare after: the old code raised "token expired" inside the
+    # try block that converted it to "invalid exp claim".
     try:
-        if int(payload["exp"]) < int(time.time()):
-            raise ValueError("token expired")
+        exp = int(payload["exp"])
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid exp claim") from exc
+    if exp < int(time.time()):
+        raise ValueError("token expired")
 
     return payload
 

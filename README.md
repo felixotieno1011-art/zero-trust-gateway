@@ -60,7 +60,7 @@ cd zero-trust-gateway
 
 # 2. Create a .env with a JWT secret (must be 32+ chars)
 cat > .env << 'EOF'
-JWT_SECRET=change-me-to-a-random-48-char-string
+JWT_SECRET=PASTE_OUTPUT_OF__python -c "import secrets; print(secrets.token_urlsafe(48))"
 POSTGRES_PASSWORD=gateway_dev_password
 EOF
 

@@ -1,17 +1,17 @@
 """Redis sliding-window rate limiter for the gateway.
 
-Three independent buckets per request:
-- per-IP:         default 100 requests / 60s
-- per-user:       300 requests / 60s (only after JWT verified)
-- per-endpoint:   overrides for sensitive paths (e.g. login: 5/min)
+Buckets checked here (before auth):
+- per-endpoint: strict limits for sensitive paths (login: 5/min, ...)
+- per-IP:       default 100 requests / 60s
 
-Uses Redis sorted sets: each request adds a member with score=now.
-Before counting, we remove entries older than the window. Remaining
-count is compared to the limit.
+The per-user bucket (300/min) needs a verified identity, so it is enforced
+in JWTAuthMiddleware using USER_LIMIT / check_and_record from this module.
 
-Sliding window avoids the fixed-window boundary problem where a client
-can do 2x the limit by timing requests around the reset boundary.
+Client IP: X-Forwarded-For is honoured ONLY when the socket peer is listed in
+TRUSTED_PROXIES (comma-separated IPs/CIDRs). Otherwise the socket peer is used,
+so clients cannot dodge limits by spoofing the header.
 """
+import ipaddress
 import os
 import secrets
 import time
@@ -19,6 +19,7 @@ from pathlib import Path
 
 import redis
 from dotenv import load_dotenv
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -32,7 +33,7 @@ load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
 
 DEFAULT_WINDOW_SECONDS = 60
 
-# (limit, window_seconds) per bucket type
+# (limit, window_seconds)
 IP_LIMIT = (int(os.getenv("RATE_LIMIT_IP_PER_MIN", "100")), DEFAULT_WINDOW_SECONDS)
 USER_LIMIT = (int(os.getenv("RATE_LIMIT_USER_PER_MIN", "300")), DEFAULT_WINDOW_SECONDS)
 
@@ -44,13 +45,11 @@ ENDPOINT_LIMITS = {
     "/auth/logout": (10, 60),
 }
 
-PUBLIC_PATHS = {
-    "/health",
-}
+PUBLIC_PATHS = {"/health"}
 
 
 # ---------------------------------------------------------------------------
-# Redis client (lazy singleton)
+# Redis client (lazy singleton, short timeouts so a hung Redis can't stall us)
 # ---------------------------------------------------------------------------
 
 _redis_client: redis.Redis | None = None
@@ -60,7 +59,12 @@ def get_redis() -> redis.Redis:
     global _redis_client
     if _redis_client is None:
         url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-        _redis_client = redis.Redis.from_url(url, decode_responses=True)
+        _redis_client = redis.Redis.from_url(
+            url,
+            decode_responses=True,
+            socket_timeout=0.5,
+            socket_connect_timeout=0.5,
+        )
     return _redis_client
 
 
@@ -71,64 +75,80 @@ def reset_redis_client() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Core algorithm
+# Core algorithm (blocking; call via run_in_threadpool from async code)
 # ---------------------------------------------------------------------------
 
 def check_and_record(key: str, limit: int, window_seconds: int) -> tuple[bool, int, int]:
-    """Sliding-window check.
+    """Sliding-window check. Returns (allowed, remaining, reset_seconds).
 
-    Returns (allowed, remaining, reset_seconds).
-    On Redis failure: fails open (allowed=True) so the gateway stays up.
+    The pipeline is MULTI/EXEC, so prune+add+count is atomic on the server.
+    On Redis failure this fails open so the gateway stays up.
     """
     try:
         r = get_redis()
         now = time.time()
-        cutoff = now - window_seconds
-
-        # Unique member: now + random suffix so same-millisecond requests don't collide
         member = f"{now}:{secrets.token_hex(4)}"
 
-        # Pipeline for atomicity at the app level (not strict across replicas,
-        # but sufficient for single-instance gateway; use Lua for multi-instance)
         pipe = r.pipeline()
-        pipe.zremrangebyscore(key, 0, cutoff)
+        pipe.zremrangebyscore(key, 0, now - window_seconds)
         pipe.zadd(key, {member: now})
         pipe.zcard(key)
         pipe.expire(key, window_seconds + 1)
         results = pipe.execute()
 
-        count = results[2]  # after zremrangebyscore + zadd
-
+        count = results[2]
         if count > limit:
-            # Over the limit — roll back by removing our own entry
-            r.zrem(key, member)
-            remaining = 0
-            allowed = False
-        else:
-            remaining = max(0, limit - count)
-            allowed = True
-
-        return allowed, remaining, window_seconds
+            r.zrem(key, member)  # don't let rejected requests extend the block
+            return False, 0, window_seconds
+        return True, max(0, limit - count), window_seconds
     except redis.RedisError:
-        # Fail open — a broken limiter shouldn't take the gateway down
         return True, limit, window_seconds
 
 
+# ---------------------------------------------------------------------------
+# Client IP
+# ---------------------------------------------------------------------------
+
+def _trusted_networks():
+    nets = []
+    for raw in os.getenv("TRUSTED_PROXIES", "").split(","):
+        raw = raw.strip()
+        if raw:
+            try:
+                nets.append(ipaddress.ip_network(raw, strict=False))
+            except ValueError:
+                continue
+    return nets
+
+
+def _is_trusted(ip: str, nets) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in n for n in nets)
+
+
 def _client_ip(request: Request) -> str:
-    """Best-effort client IP. Prefer X-Forwarded-For's first entry (when
-    behind a trusted proxy) but fall back to the socket peer."""
+    peer = request.client.host if request.client else "unknown"
+    nets = _trusted_networks()
+    if not nets or not _is_trusted(peer, nets):
+        return peer
+
     xff = request.headers.get("x-forwarded-for", "")
-    if xff:
-        return xff.split(",")[0].strip()
-    if request.client:
-        return request.client.host
-    return "unknown"
+    hops = [h.strip() for h in xff.split(",") if h.strip()]
+    # Walk right-to-left: the first hop NOT in our trusted set is the real client.
+    for hop in reversed(hops):
+        if not _is_trusted(hop, nets):
+            return hop
+    return hops[0] if hops else peer
 
 
-def _endpoint_limit(path: str) -> tuple[int, int] | None:
+def _endpoint_limit(path: str):
+    """Return (prefix, (limit, window)) or None."""
     for prefix, cfg in ENDPOINT_LIMITS.items():
         if path.startswith(prefix):
-            return cfg
+            return prefix, cfg
     return None
 
 
@@ -139,85 +159,37 @@ def _endpoint_limit(path: str) -> tuple[int, int] | None:
 class RateLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
-
         if path in PUBLIC_PATHS:
             return await call_next(request)
 
-        headers_to_add: dict[str, str] = {}
-        blocked = False
-        retry_after = 0
+        ip = _client_ip(request)
 
-        # 1. Endpoint-specific limit (strictest, checked first)
+        checks = []  # (scope, key, limit, window), strictest first
         ep = _endpoint_limit(path)
         if ep:
-            limit, window = ep
-            key = f"rl:endpoint:{path}:{_client_ip(request)}"
-            allowed, remaining, reset = check_and_record(key, limit, window)
-            if not allowed:
-                blocked = True
-                retry_after = reset
-                headers_to_add.update({
-                    "X-RateLimit-Limit": str(limit),
-                    "X-RateLimit-Remaining": "0",
-                    "X-RateLimit-Reset": str(reset),
-                    "X-RateLimit-Scope": "endpoint",
-                })
-            else:
-                headers_to_add.update({
-                    "X-RateLimit-Limit": str(limit),
-                    "X-RateLimit-Remaining": str(remaining),
-                    "X-RateLimit-Reset": str(reset),
-                    "X-RateLimit-Scope": "endpoint",
-                })
+            prefix, (limit, window) = ep
+            checks.append(("endpoint", f"rl:endpoint:{prefix}:{ip}", limit, window))
+        checks.append(("ip", f"rl:ip:{ip}", IP_LIMIT[0], IP_LIMIT[1]))
 
-        # 2. Per-IP limit (if not already blocked)
-        if not blocked:
-            limit, window = IP_LIMIT
-            key = f"rl:ip:{_client_ip(request)}"
-            allowed, remaining, reset = check_and_record(key, limit, window)
-            if not allowed:
-                blocked = True
-                retry_after = reset
-                headers_to_add.update({
-                    "X-RateLimit-Limit": str(limit),
-                    "X-RateLimit-Remaining": "0",
-                    "X-RateLimit-Reset": str(reset),
-                    "X-RateLimit-Scope": "ip",
-                })
-            elif "X-RateLimit-Limit" not in headers_to_add:
-                # Endpoint limit took the headers; otherwise show IP headers
-                headers_to_add.update({
-                    "X-RateLimit-Limit": str(limit),
-                    "X-RateLimit-Remaining": str(remaining),
-                    "X-RateLimit-Reset": str(reset),
-                    "X-RateLimit-Scope": "ip",
-                })
-
-        # 3. Per-user limit (only if auth middleware ran and set state)
-        #    Note: rate_limit runs BEFORE auth in our chain, so user identity
-        #    isn't available yet. We check `request.state` defensively in
-        #    case middleware order changes.
-        user_id = getattr(request.state, "user_id", None)
-        if not blocked and user_id:
-            limit, window = USER_LIMIT
-            key = f"rl:user:{user_id}"
-            allowed, remaining, reset = check_and_record(key, limit, window)
-            if not allowed:
-                blocked = True
-                retry_after = reset
-                headers_to_add.update({
-                    "X-RateLimit-Limit": str(limit),
-                    "X-RateLimit-Remaining": "0",
-                    "X-RateLimit-Reset": str(reset),
-                    "X-RateLimit-Scope": "user",
-                })
-
-        if blocked:
-            return JSONResponse(
-                {"error": "rate limit exceeded"},
-                status_code=429,
-                headers={**headers_to_add, "Retry-After": str(retry_after)},
+        headers_to_add: dict[str, str] = {}
+        for scope, key, limit, window in checks:
+            allowed, remaining, reset = await run_in_threadpool(
+                check_and_record, key, limit, window
             )
+            hdrs = {
+                "X-RateLimit-Limit": str(limit),
+                "X-RateLimit-Remaining": str(remaining),
+                "X-RateLimit-Reset": str(reset),
+                "X-RateLimit-Scope": scope,
+            }
+            if not allowed:
+                return JSONResponse(
+                    {"error": "rate limit exceeded"},
+                    status_code=429,
+                    headers={**hdrs, "Retry-After": str(reset)},
+                )
+            if not headers_to_add:  # strictest allowed bucket reports its headers
+                headers_to_add = hdrs
 
         response = await call_next(request)
         for k, v in headers_to_add.items():

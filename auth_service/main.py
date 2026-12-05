@@ -1,4 +1,5 @@
 """Authentication service: register, login, refresh, logout, /me."""
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -6,12 +7,13 @@ from datetime import datetime
 import bcrypt
 from dotenv import load_dotenv
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from auth_service.db import (
-    find_refresh_token,
+    consume_refresh_token,
     get_conn,
     init_schema,
     revoke_refresh_token,
@@ -28,7 +30,13 @@ from auth_service.tokens import (
 
 load_dotenv()
 
+log = logging.getLogger("auth_service")
+
 BCRYPT_ROUNDS = int(os.getenv("BCRYPT_ROUNDS", "12"))
+
+# Verified against when the email is unknown, so login timing doesn't reveal
+# which emails are registered.
+_DUMMY_HASH = bcrypt.hashpw(b"dummy-password", bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode("ascii")
 
 
 def hash_password(password: str) -> str:
@@ -48,8 +56,13 @@ def _json_error(message: str, status: int = 400) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status)
 
 
+def _internal_error(exc: Exception) -> JSONResponse:
+    """Log details server-side; never return them to the client."""
+    log.error("internal error", exc_info=exc)
+    return _json_error("internal error", 500)
+
+
 def _issue_tokens(conn, user_id: int, email: str) -> dict:
-    """Issue a fresh access + refresh pair and store the refresh in DB."""
     access = make_access_token(user_id, email)
     refresh = make_refresh_token(user_id)
     store_refresh_token(conn, user_id, refresh, refresh_expiry_datetime())
@@ -59,6 +72,63 @@ def _issue_tokens(conn, user_id: int, email: str) -> dict:
         "token_type": "bearer",
         "expires_in": access_expire_seconds(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Blocking helpers (run via run_in_threadpool so they never stall the loop)
+# ---------------------------------------------------------------------------
+
+def _create_user(email: str, password_hash: str):
+    """Return (id, email), or None if the email already exists."""
+    with get_conn() as conn:
+        try:
+            rows = conn.run(
+                "INSERT INTO users (email, password_hash) VALUES (:email, :ph) RETURNING id, email",
+                email=email,
+                ph=password_hash,
+            )
+        except Exception as exc:
+            if "23505" in str(exc):  # unique_violation
+                return None
+            raise
+    return rows[0]
+
+
+def _find_user(email: str):
+    with get_conn() as conn:
+        rows = conn.run(
+            "SELECT id, email, password_hash FROM users WHERE email = :email",
+            email=email,
+        )
+    return rows[0] if rows else None
+
+
+def _login_tokens(user_id: int, email: str) -> dict:
+    with get_conn() as conn:
+        return _issue_tokens(conn, user_id, email)
+
+
+def _rotate_refresh(token: str):
+    """Returns (tokens, error_message). Exactly one of them is None."""
+    with get_conn() as conn:
+        row = consume_refresh_token(conn, token)  # atomic: only one caller wins
+        if not row:
+            return None, "refresh token revoked or unknown"
+
+        user_id, expires_at = row
+        if expires_at and expires_at < datetime.now(expires_at.tzinfo):
+            return None, "refresh token expired"
+
+        user_rows = conn.run("SELECT email FROM users WHERE id = :uid", uid=user_id)
+        if not user_rows:
+            return None, "user no longer exists"
+
+        return _issue_tokens(conn, user_id, user_rows[0][0]), None
+
+
+def _revoke(token: str) -> int:
+    with get_conn() as conn:
+        return revoke_refresh_token(conn, token)
 
 
 # ---------------------------------------------------------------------------
@@ -78,23 +148,15 @@ async def register(request: Request) -> JSONResponse:
         return _json_error("invalid JSON body", 400)
 
     try:
-        password_hash = hash_password(data["password"])
+        password_hash = await run_in_threadpool(hash_password, data["password"])
+        row = await run_in_threadpool(_create_user, data["email"], password_hash)
     except Exception as exc:
-        return _json_error(f"hash error: {exc}", 500)
+        return _internal_error(exc)
 
-    try:
-        with get_conn() as conn:
-            if conn.run("SELECT id FROM users WHERE email = :email", email=data["email"]):
-                return _json_error("email already registered", 409)
-            rows = conn.run(
-                "INSERT INTO users (email, password_hash) VALUES (:email, :ph) RETURNING id, email",
-                email=data["email"],
-                ph=password_hash,
-            )
-    except Exception as exc:
-        return _json_error(f"database error: {exc}", 500)
+    if row is None:
+        return _json_error("email already registered", 409)
 
-    user_id, email = rows[0]
+    user_id, email = row
     return JSONResponse({"id": user_id, "email": email}, status_code=201)
 
 
@@ -107,109 +169,72 @@ async def login(request: Request) -> JSONResponse:
         return _json_error("invalid JSON body", 400)
 
     try:
-        with get_conn() as conn:
-            rows = conn.run(
-                "SELECT id, email, password_hash FROM users WHERE email = :email",
-                email=data["email"],
-            )
+        user = await run_in_threadpool(_find_user, data["email"])
+        stored_hash = user[2] if user else _DUMMY_HASH
+        ok = await run_in_threadpool(verify_password, data["password"], stored_hash)
+        if not user or not ok:
+            return _json_error("invalid credentials", 401)
+        tokens = await run_in_threadpool(_login_tokens, user[0], user[1])
     except Exception as exc:
-        return _json_error(f"database error: {exc}", 500)
-
-    if not rows:
-        return _json_error("invalid credentials", 401)
-
-    user_id, email, password_hash = rows[0]
-    if not verify_password(data["password"], password_hash):
-        return _json_error("invalid credentials", 401)
-
-    try:
-        with get_conn() as conn:
-            tokens = _issue_tokens(conn, user_id, email)
-    except Exception as exc:
-        return _json_error(f"database error: {exc}", 500)
+        return _internal_error(exc)
 
     return JSONResponse(tokens)
 
 
-async def refresh(request: Request) -> JSONResponse:
-    """Exchange a refresh token for a new access + refresh pair (rotation).
-
-    The old refresh token is deleted (revoked) so it cannot be reused.
-    """
+async def _read_refresh_token(request: Request):
+    """Returns (token, error_response)."""
     try:
         body = await request.json()
     except Exception:
-        return _json_error("invalid JSON body", 400)
-
+        return None, _json_error("invalid JSON body", 400)
     if not isinstance(body, dict):
-        return _json_error("body must be a JSON object", 400)
-
+        return None, _json_error("body must be a JSON object", 400)
     token = body.get("refresh_token")
     if not isinstance(token, str) or not token:
-        return _json_error("refresh_token required", 400)
+        return None, _json_error("refresh_token required", 400)
+    return token, None
+
+
+async def refresh(request: Request) -> JSONResponse:
+    """Exchange a refresh token for a new access + refresh pair (rotation)."""
+    token, err = await _read_refresh_token(request)
+    if err:
+        return err
 
     try:
         payload = verify_token(token, load_secret())
     except ValueError as exc:
         return _json_error(str(exc), 401)
     except RuntimeError as exc:
-        return _json_error(f"server misconfigured: {exc}", 500)
+        log.error("misconfigured: %s", exc)
+        return _json_error("server misconfigured", 500)
 
     if payload.get("type") != "refresh":
         return _json_error("invalid token type", 401)
 
     try:
-        with get_conn() as conn:
-            stored = find_refresh_token(conn, token)
-            if not stored:
-                return _json_error("refresh token revoked or unknown", 401)
-
-            _stored_id, user_id, expires_at = stored
-
-            # Guard against expired DB rows
-            if expires_at and expires_at < datetime.now(expires_at.tzinfo):
-                revoke_refresh_token(conn, token)
-                return _json_error("refresh token expired", 401)
-
-            # Fetch user email for the new access token
-            user_rows = conn.run("SELECT email FROM users WHERE id = :uid", uid=user_id)
-            if not user_rows:
-                revoke_refresh_token(conn, token)
-                return _json_error("user no longer exists", 401)
-            email = user_rows[0][0]
-
-            # Rotation: delete old, insert new
-            revoke_refresh_token(conn, token)
-            tokens = _issue_tokens(conn, user_id, email)
+        tokens, error = await run_in_threadpool(_rotate_refresh, token)
     except Exception as exc:
-        return _json_error(f"database error: {exc}", 500)
+        return _internal_error(exc)
 
+    if error:
+        return _json_error(error, 401)
     return JSONResponse(tokens)
 
 
 async def logout(request: Request) -> JSONResponse:
     """Revoke a refresh token. Access tokens remain valid until they expire."""
-    try:
-        body = await request.json()
-    except Exception:
-        return _json_error("invalid JSON body", 400)
-
-    if not isinstance(body, dict):
-        return _json_error("body must be a JSON object", 400)
-
-    token = body.get("refresh_token")
-    if not isinstance(token, str) or not token:
-        return _json_error("refresh_token required", 400)
+    token, err = await _read_refresh_token(request)
+    if err:
+        return err
 
     try:
-        with get_conn() as conn:
-            deleted = revoke_refresh_token(conn, token)
+        deleted = await run_in_threadpool(_revoke, token)
     except Exception as exc:
-        return _json_error(f"database error: {exc}", 500)
+        return _internal_error(exc)
 
     if deleted == 0:
         return _json_error("refresh token not found", 404)
-
     return JSONResponse({"status": "logged out"}, status_code=200)
 
 
@@ -224,16 +249,21 @@ async def me(request: Request) -> JSONResponse:
     except ValueError as exc:
         return _json_error(str(exc), 401)
     except RuntimeError as exc:
-        return _json_error(f"server misconfigured: {exc}", 500)
+        log.error("misconfigured: %s", exc)
+        return _json_error("server misconfigured", 500)
 
     if payload.get("type") != "access":
         return _json_error("invalid token type", 401)
 
-    return JSONResponse({"id": int(payload["sub"]), "email": payload.get("email")})
+    try:
+        return JSONResponse({"id": int(payload["sub"]), "email": payload.get("email")})
+    except (KeyError, TypeError, ValueError):
+        return _json_error("invalid token", 401)
 
 
 @asynccontextmanager
 async def lifespan(app: Starlette):
+    load_secret()  # fail fast at startup if JWT_SECRET is missing/short
     init_schema()
     yield
 
