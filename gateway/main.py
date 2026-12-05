@@ -23,7 +23,9 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from auth_service.jwt_utils import load_secret
+from gateway.middleware.access_log import AccessLogMiddleware
 from gateway.middleware.auth import JWTAuthMiddleware
+from gateway.middleware.body_limit import BodyLimitMiddleware
 from gateway.middleware.rate_limit import RateLimitMiddleware
 from gateway.middleware.waf import WAFMiddleware
 
@@ -138,3 +140,8 @@ app = Starlette(routes=routes, lifespan=lifespan)
 app.add_middleware(JWTAuthMiddleware)
 app.add_middleware(WAFMiddleware)
 app.add_middleware(RateLimitMiddleware)
+
+# Added last, so outermost: the access log wraps everything (it records 413/429/403
+# too), then the body size limit runs before any body is buffered.
+app.add_middleware(BodyLimitMiddleware)
+app.add_middleware(AccessLogMiddleware)

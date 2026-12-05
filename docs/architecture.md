@@ -74,3 +74,19 @@ defense-in-depth theater. internal:true blocks host routing.
 
 **Fail-open rate limiting:** if Redis dies, we allow requests. Rate
 limiting is protection, not a gate.
+
+## Request IDs, audit log and body limit
+
+Middleware order (outermost first): access log -> body size limit -> rate limit
+-> WAF -> JWT auth -> proxy.
+
+- **Body limit:** `Content-Length` over `MAX_BODY_BYTES` (default 1 MiB) gets 413;
+  chunked uploads get 411; ambiguous framing gets 400. Checked before any body
+  is buffered.
+- **Request IDs:** every response carries `X-Request-ID`. A client-supplied ID is
+  kept only if it matches `[A-Za-z0-9._-]{8,64}`; otherwise one is generated. The
+  ID is also forwarded to backends.
+- **Audit log:** one JSON line per request on stdout (`/health` is skipped), with
+  `event` (`auth.login`, `auth.refresh`, ...), `outcome`, and `blocked_by`
+  (`rate_limit`, `waf`, `body_limit`, `auth`). Query strings, bodies and
+  credentials are never logged.
