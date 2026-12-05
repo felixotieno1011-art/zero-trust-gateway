@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Reinstall project dependencies into the venv from requirements.txt.
+# Reinstall project dependencies into the venv from requirements-dev.txt.
 # Use this if tests fail with ModuleNotFoundError.
 set -e
 
@@ -12,8 +12,8 @@ fi
 
 source .venv/bin/activate
 echo "Installing dependencies..."
-uv pip install -r requirements.txt
+uv pip install -r requirements-dev.txt
 
 echo ""
 echo "=== Verify ==="
-python -c "import starlette, uvicorn, passlib, redis, pg8000, httpx, pytest, dotenv; print('all imports OK ✅')"
+python -c "import starlette, uvicorn, redis, pg8000, httpx, pytest, dotenv; print('all imports OK ✅')"

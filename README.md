@@ -1,7 +1,6 @@
 
 [![CI](https://github.com/felixotieno1011-art/zero-trust-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/felixotieno1011-art/zero-trust-gateway/actions/workflows/ci.yml)
 [![Security Scan](https://github.com/felixotieno1011-art/zero-trust-gateway/actions/workflows/security.yml/badge.svg)](https://github.com/felixotieno1011-art/zero-trust-gateway/actions/workflows/security.yml)
-![Tests](https://img.shields.io/badge/tests-69%20passing-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 
@@ -59,9 +58,9 @@ git clone https://github.com/felixotieno1011-art/zero-trust-gateway.git
 cd zero-trust-gateway
 
 # 2. Create a .env with a JWT secret (must be 32+ chars)
-cat > .env << 'EOF'
-JWT_SECRET=PASTE_OUTPUT_OF__python -c "import secrets; print(secrets.token_urlsafe(48))"
-POSTGRES_PASSWORD=gateway_dev_password
+cat > .env <<EOF
+JWT_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')
+POSTGRES_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(16))')
 EOF
 
 # 3. Start everything
@@ -69,6 +68,8 @@ docker compose up -d
 
 # 4. Wait ~10 seconds, then check
 curl http://localhost:8080/health
+```
+
 ## Why Starlette instead of FastAPI
 
 Built and tested on Termux (Android, aarch64, Python 3.14). FastAPI's dependency on `pydantic-core` (Rust) cannot be built on this target because `rustup` does not support `aarch64-unknown-linux-android`. Starlette provides the same async framework primitives without Rust dependencies.
@@ -78,8 +79,8 @@ Built and tested on Termux (Android, aarch64, Python 3.14). FastAPI's dependency
 - **Starlette** — async web framework
 - **Custom JWT** — HS256 implementation using Python stdlib (`hmac`, `hashlib`)
 - **PostgreSQL** — user store, connected via `pg8000` (pure-Python driver)
-- **Redis** — rate limiting and session cache
-- **bcrypt** — password hashing via `passlib`
+- **Redis** — sliding-window rate limiting
+- **bcrypt** — password hashing (used directly, no passlib)
 - **Docker Compose** — network isolation (edge / app / data)
 - **GitHub Actions** — CI validation
 
@@ -92,14 +93,22 @@ Built and tested on Termux (Android, aarch64, Python 3.14). FastAPI's dependency
 - [x] Redis rate limiting
 - [x] Docker Compose stack
 - [x] GitHub Actions CI
-- [x] Tests (69 passing)
+- [x] Tests (unit + integration, run in CI)
 - [ ] Deployment
 
 ## Local Development
 
 ```bash
-uv pip install starlette uvicorn passlib redis pg8000 python-multipart email-validator pytest httpx
+pip install -r requirements-dev.txt
 uvicorn auth_service.main:app --host 127.0.0.1 --port 8001 --reload
+```
+
+Run the tests (they start the services themselves but need Postgres and Redis on
+localhost; see `tests/conftest.py` for the `PG*` variables they read):
+
+```bash
+pytest -q
+```
 
 ## Progress Log
 
@@ -110,11 +119,6 @@ uvicorn auth_service.main:app --host 127.0.0.1 --port 8001 --reload
 - [x] PostgreSQL users + refresh_tokens tables
 - [x] Endpoints: /health, /register, /login, /me
 - [x] 8 attack tests verified (401/400/409 as appropriate)
-
-### Day 2 — Coming Next
-- [ ] POST /refresh (token rotation)
-- [ ] POST /logout (token revocation)
-- [ ] Pytest suite with HTTP tests
 
 ### Day 2 — Token Lifecycle + Tests ✅
 - [x] POST /refresh with token rotation
@@ -178,6 +182,15 @@ uvicorn auth_service.main:app --host 127.0.0.1 --port 8001 --reload
 - [x] Weekly scheduled run to catch newly-disclosed CVEs
 - [x] All 5 CI jobs green (test, docker, pip-audit, gitleaks, bandit)
 
+
+### Day 8 — Hardening, audit log, WAF v2 ✅
+- [x] Rate limiting works in Docker (Redis on its own network), trusted-proxy aware client IP
+- [x] Per-user limit enforced after authentication
+- [x] Atomic refresh rotation, hashed refresh tokens at rest, reuse detection, expired-token purge
+- [x] Blocking work moved off the event loop; shared HTTP client; no internal errors returned to clients
+- [x] Request body size limit (413/411), request IDs, structured JSON audit log
+- [x] WAF v2: input normalisation, per-value scoring, credential fields skipped, header inspection
+- [x] Dependencies split into runtime / dev and pinned; Dependabot enabled
 
 ## Documentation
 

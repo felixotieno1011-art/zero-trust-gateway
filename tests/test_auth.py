@@ -193,3 +193,29 @@ def test_logout_revokes_token(client):
 def test_logout_unknown_token(client):
     r = client.post("/logout", json={"refresh_token": "a.b.c"})
     assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Reuse detection + purge
+# ---------------------------------------------------------------------------
+
+def test_refresh_reuse_revokes_all_sessions(client):
+    """Replaying an already-used refresh token also kills the session that was
+    legitimately issued from it (possible theft)."""
+    register(client)
+    first = login(client).json()["refresh_token"]
+    second = client.post("/refresh", json={"refresh_token": first}).json()["refresh_token"]
+
+    assert client.post("/refresh", json={"refresh_token": first}).status_code == 401
+    assert client.post("/refresh", json={"refresh_token": second}).status_code == 401
+
+
+def test_purge_expired_tokens(client):
+    from auth_service.db import get_conn, purge_expired_tokens
+
+    register(client)
+    login(client)
+    with get_conn() as conn:
+        conn.run("UPDATE refresh_tokens SET expires_at = NOW() - INTERVAL '1 hour'")
+        assert purge_expired_tokens(conn) == 1
+        assert conn.run("SELECT count(*) FROM refresh_tokens")[0][0] == 0

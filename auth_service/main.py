@@ -1,4 +1,5 @@
 """Authentication service: register, login, refresh, logout, /me."""
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -16,6 +17,8 @@ from auth_service.db import (
     consume_refresh_token,
     get_conn,
     init_schema,
+    purge_expired_tokens,
+    revoke_all_user_tokens,
     revoke_refresh_token,
     store_refresh_token,
 )
@@ -33,6 +36,9 @@ load_dotenv()
 log = logging.getLogger("auth_service")
 
 BCRYPT_ROUNDS = int(os.getenv("BCRYPT_ROUNDS", "12"))
+# A correctly signed refresh token that is no longer stored was already used,
+# logged out or purged. Treat the replay as possible theft: end all sessions.
+REUSE_DETECTION = os.getenv("REFRESH_REUSE_DETECTION", "1") == "1"
 
 # Verified against when the email is unknown, so login timing doesn't reveal
 # which emails are registered.
@@ -108,11 +114,17 @@ def _login_tokens(user_id: int, email: str) -> dict:
         return _issue_tokens(conn, user_id, email)
 
 
-def _rotate_refresh(token: str):
+def _rotate_refresh(token: str, sub: str):
     """Returns (tokens, error_message). Exactly one of them is None."""
     with get_conn() as conn:
         row = consume_refresh_token(conn, token)  # atomic: only one caller wins
         if not row:
+            if REUSE_DETECTION:
+                try:
+                    revoked = revoke_all_user_tokens(conn, int(sub))
+                    log.warning("refresh token reuse: user=%s sessions_revoked=%d", sub, revoked)
+                except (TypeError, ValueError):
+                    pass
             return None, "refresh token revoked or unknown"
 
         user_id, expires_at = row
@@ -213,7 +225,7 @@ async def refresh(request: Request) -> JSONResponse:
         return _json_error("invalid token type", 401)
 
     try:
-        tokens, error = await run_in_threadpool(_rotate_refresh, token)
+        tokens, error = await run_in_threadpool(_rotate_refresh, token, str(payload.get("sub", "")))
     except Exception as exc:
         return _internal_error(exc)
 
@@ -261,11 +273,32 @@ async def me(request: Request) -> JSONResponse:
         return _json_error("invalid token", 401)
 
 
+def _purge() -> int:
+    with get_conn() as conn:
+        return purge_expired_tokens(conn)
+
+
+async def _purge_loop():
+    """Delete expired refresh tokens at startup and then hourly."""
+    while True:
+        try:
+            removed = await run_in_threadpool(_purge)
+            if removed:
+                log.info("purged %d expired refresh tokens", removed)
+        except Exception as exc:
+            log.error("refresh token purge failed", exc_info=exc)
+        await asyncio.sleep(3600)
+
+
 @asynccontextmanager
 async def lifespan(app: Starlette):
     load_secret()  # fail fast at startup if JWT_SECRET is missing/short
     init_schema()
-    yield
+    purge_task = asyncio.create_task(_purge_loop())
+    try:
+        yield
+    finally:
+        purge_task.cancel()
 
 
 app = Starlette(
