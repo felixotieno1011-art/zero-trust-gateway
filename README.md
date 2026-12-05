@@ -192,6 +192,15 @@ pytest -q
 - [x] WAF v2: input normalisation, per-value scoring, credential fields skipped, header inspection
 - [x] Dependencies split into runtime / dev and pinned; Dependabot enabled
 
+### Day 8 — Hardening, audit log, WAF v2 ✅
+- [x] Rate limiting works in Docker (Redis on its own network), trusted-proxy aware client IP
+- [x] Per-user limit enforced after authentication
+- [x] Atomic refresh rotation, hashed refresh tokens at rest, reuse detection, expired-token purge
+- [x] Blocking work moved off the event loop; shared HTTP client; no internal errors returned to clients
+- [x] Request body size limit (413/411), request IDs, structured JSON audit log
+- [x] WAF v2: input normalisation, per-value scoring, credential fields skipped, header inspection
+- [x] Dependencies split into runtime / dev and pinned; Dependabot enabled
+
 ## Documentation
 
 - [SECURITY.md](SECURITY.md) — threat model, attack scenarios, mitigations
