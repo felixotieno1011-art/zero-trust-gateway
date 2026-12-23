@@ -246,7 +246,7 @@ def flush_redis_counters():
 
     def _flush():
         try:
-            r = _redis.Redis.from_url("redis://localhost:6379/0", decode_responses=True)
+            r = _redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)
             r.flushdb()
         except _redis.RedisError:
             pass
