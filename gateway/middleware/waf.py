@@ -24,6 +24,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from gateway.middleware.body_guard import check_body, strip_sql_comments
+
 
 # ---------------------------------------------------------------------------
 # Rule definitions: (name, pattern, weight)
@@ -95,7 +97,6 @@ INSPECTED_HEADERS = ("user-agent", "referer", "origin", "cookie", "x-forwarded-h
 # ---------------------------------------------------------------------------
 
 _MYSQL_VERSIONED_RE = re.compile(r"/\*!\d*")   # /*!50000UNION*/ -> UNION
-_SQL_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 _WS_RE = re.compile(r"\s+")
 
 
@@ -111,7 +112,7 @@ def _normalize(text: str, plus_as_space: bool = False) -> str:
     text = html.unescape(text)
     text = text.replace("\x00", "")
     text = _MYSQL_VERSIONED_RE.sub(" ", text)
-    text = _SQL_COMMENT_RE.sub(" ", text)
+    text = strip_sql_comments(text)
     text = text.replace("*/", " ")
     return _WS_RE.sub(" ", text)
 
@@ -177,15 +178,18 @@ def inspect_request_parts(
             check(value, plus_as_space=False)
 
     if body:
-        text = body.decode("utf-8", errors="replace")
+        text = body.decode("utf-8-sig", errors="replace")
         ct = (content_type or "").lower()
 
-        if "json" in ct:
-            try:
-                for s in _iter_inspectable(json.loads(text)):
-                    check(s, plus_as_space=False)
-            except ValueError:
-                check(text, plus_as_space=True)   # invalid JSON: inspect raw
+        # Backends may parse JSON whatever the Content-Type says, so we do too.
+        try:
+            strings = list(_iter_inspectable(json.loads(text)))
+        except (ValueError, RecursionError):
+            strings = None
+
+        if strings is not None:
+            for s in strings:
+                check(s, plus_as_space=False)
         elif "x-www-form-urlencoded" in ct:
             for k, v in urllib.parse.parse_qsl(text, keep_blank_values=True):
                 check(k, plus_as_space=False)
@@ -215,6 +219,11 @@ class WAFMiddleware(BaseHTTPMiddleware):
         body = b""
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             body = await request.body()
+
+        rejected = check_body(body, request.headers.get("content-type", ""))
+        if rejected:
+            status, message = rejected
+            return JSONResponse({"error": message}, status_code=status)
 
         score, matched = inspect_request_parts(
             method=request.method,
