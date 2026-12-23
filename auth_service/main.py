@@ -116,26 +116,41 @@ def _login_tokens(user_id: int, email: str) -> dict:
 
 def _rotate_refresh(token: str, sub: str):
     """Returns (tokens, error_message). Exactly one of them is None."""
+    try:
+        user_id = int(sub)
+    except (TypeError, ValueError):
+        return None, "refresh token revoked or unknown"
+
     with get_conn() as conn:
-        row = consume_refresh_token(conn, token)  # atomic: only one caller wins
-        if not row:
-            if REUSE_DETECTION:
-                try:
-                    revoked = revoke_all_user_tokens(conn, int(sub))
-                    log.warning("refresh token reuse: user=%s sessions_revoked=%d", sub, revoked)
-                except (TypeError, ValueError):
-                    pass
-            return None, "refresh token revoked or unknown"
+        conn.run("BEGIN")
+        try:
+            result = _rotate_locked(conn, token, user_id)
+            conn.run("COMMIT")
+        except Exception:
+            conn.run("ROLLBACK")
+            raise
+    return result
 
-        user_id, expires_at = row
-        if expires_at and expires_at < datetime.now(expires_at.tzinfo):
-            return None, "refresh token expired"
 
-        user_rows = conn.run("SELECT email FROM users WHERE id = :uid", uid=user_id)
-        if not user_rows:
-            return None, "user no longer exists"
+def _rotate_locked(conn, token: str, user_id: int):
+    # The row lock makes rotations for one user run one at a time, so reuse
+    # detection always sees a token that an earlier request has just issued.
+    user_rows = conn.run("SELECT email FROM users WHERE id = :uid FOR UPDATE", uid=user_id)
+    if not user_rows:
+        return None, "user no longer exists"
 
-        return _issue_tokens(conn, user_id, user_rows[0][0]), None
+    row = consume_refresh_token(conn, token)
+    if not row:
+        if REUSE_DETECTION:
+            revoked = revoke_all_user_tokens(conn, user_id)
+            log.warning("refresh token reuse: user=%s sessions_revoked=%d", user_id, revoked)
+        return None, "refresh token revoked or unknown"
+
+    _, expires_at = row
+    if expires_at and expires_at < datetime.now(expires_at.tzinfo):
+        return None, "refresh token expired"
+
+    return _issue_tokens(conn, user_id, user_rows[0][0]), None
 
 
 def _revoke(token: str) -> int:
