@@ -61,6 +61,8 @@ services:
       SESSION_IDLE_MINUTES: "30"
       SESSION_MAX_DAYS: "7"
       BCRYPT_ROUNDS: "12"
+      LOGIN_MAX_FAILURES: "5"
+      LOGIN_WINDOW_SECONDS: "900"
     networks:
       - app-net
       - data-net

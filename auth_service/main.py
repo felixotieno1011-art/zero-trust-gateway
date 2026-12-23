@@ -28,6 +28,7 @@ from auth_service.db import (
 from auth_service.jwt_utils import load_secret, verify_token
 from auth_service.schemas import ValidationError, validate_login, validate_register
 from auth_service.sessions import is_revoked, revoke_sessions
+from auth_service.throttle import clear_attempts, register_attempt
 from auth_service.tokens import (
     access_expire_seconds,
     make_access_token,
@@ -230,11 +231,22 @@ async def login(request: Request) -> JSONResponse:
         return _json_error("invalid JSON body", 400)
 
     try:
+        wait = await run_in_threadpool(register_attempt, data["email"])
+    except redis.RedisError as exc:
+        log.error("login throttle unavailable: %r", exc)
+        return _json_error("login temporarily unavailable", 503)
+    if wait:
+        response = _json_error("too many attempts, try again later", 429)
+        response.headers["Retry-After"] = str(wait)
+        return response
+
+    try:
         user = await run_in_threadpool(_find_user, data["email"])
         stored_hash = user[2] if user else _DUMMY_HASH
         ok = await run_in_threadpool(verify_password, data["password"], stored_hash)
         if not user or not ok:
             return _json_error("invalid credentials", 401)
+        await run_in_threadpool(clear_attempts, data["email"])
         tokens = await run_in_threadpool(_login_tokens, user[0], user[1])
     except Exception as exc:
         return _internal_error(exc)
