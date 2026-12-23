@@ -9,6 +9,7 @@ Middleware order (outermost first, as executed per request):
 import logging
 import os
 from contextlib import asynccontextmanager
+from http.cookiejar import DefaultCookiePolicy
 from pathlib import Path
 from urllib.parse import quote
 
@@ -35,25 +36,57 @@ AUTH_SERVICE_URL = os.getenv("AUTH_SERVICE_URL", "http://127.0.0.1:8001")
 MOCK_A_URL = os.getenv("MOCK_A_URL", "http://127.0.0.1:9001")
 MOCK_B_URL = os.getenv("MOCK_B_URL", "http://127.0.0.1:9002")
 
-# Never forwarded upstream (RFC 7230 hop-by-hop headers + ones httpx recomputes)
-_DROP_REQUEST_HEADERS = {
-    "host", "content-length", "connection", "keep-alive", "proxy-authenticate",
-    "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade",
+# Connection-level headers, never forwarded in either direction
+_HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "trailers", "transfer-encoding", "upgrade",
 }
+_DROP_REQUEST_HEADERS = _HOP_BY_HOP | {"host", "content-length", "accept-encoding"}
+# The gateway's own server sets date and server
+_DROP_RESPONSE_HEADERS = _HOP_BY_HOP | {"content-length", "date", "server"}
 _BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 _client: httpx.AsyncClient | None = None
+
+
+def _new_client(**kwargs) -> httpx.AsyncClient:
+    client = httpx.AsyncClient(
+        timeout=10.0,
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        **kwargs,
+    )
+    # The client is shared by all users, so it must never remember cookies.
+    client.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+    return client
 
 
 def _get_client() -> httpx.AsyncClient:
     """One shared client: connection pooling instead of a new one per request."""
     global _client
     if _client is None:
-        _client = httpx.AsyncClient(
-            timeout=10.0,
-            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
-        )
+        _client = _new_client()
     return _client
+
+
+def _end_to_end(raw_headers, drop):
+    """Filter (name, value) byte pairs, keeping order and repeats."""
+    named = set()
+    for name, value in raw_headers:
+        if name.lower() == b"connection":
+            named.update(t.strip().lower() for t in value.decode("latin-1").split(","))
+    return [
+        (name.lower(), value) for name, value in raw_headers
+        if name.lower().decode("latin-1") not in drop | named
+    ]
+
+
+def _public_location(value: str, base: str, prefix: str) -> str:
+    """Point a backend redirect at the gateway instead of the internal address."""
+    if value == base or value.startswith(base + "/"):
+        value = value[len(base):] or "/"
+    if value.startswith("/") and not value.startswith("//"):
+        return prefix + value
+    return value
 
 
 async def _proxy(request: Request, target_base: str, path: str) -> Response:
@@ -63,34 +96,51 @@ async def _proxy(request: Request, target_base: str, path: str) -> Response:
     if any(seg in ("..", ".") for seg in segments):
         return JSONResponse({"error": "invalid path"}, status_code=400)
 
-    url = f"{target_base.rstrip('/')}/{quote('/'.join(segments), safe='/')}"
+    base = target_base.rstrip("/")
+    url = f"{base}/{quote('/'.join(segments), safe='/')}"
     if request.url.query:
         url += f"?{request.url.query}"
 
-    forward_headers = {
-        k: v for k, v in request.headers.items()
-        if k.lower() not in _DROP_REQUEST_HEADERS
-    }
+    forward_headers = _end_to_end(request.headers.raw, _DROP_REQUEST_HEADERS)
+    # Bytes pass through untouched, so only offer encodings the caller accepts.
+    accept = request.headers.get("accept-encoding", "identity")
+    forward_headers.append((b"accept-encoding", accept.encode("latin-1")))
 
     body = await request.body() if request.method in _BODY_METHODS else None
 
+    client = _get_client()
     try:
-        resp = await _get_client().request(
-            request.method, url, headers=forward_headers, content=body,
-        )
+        upstream = client.build_request(request.method, url, headers=forward_headers, content=body)
+        resp = await client.send(upstream, stream=True)
+        try:
+            content = b"".join([chunk async for chunk in resp.aiter_raw()])
+        finally:
+            await resp.aclose()
     except httpx.RequestError as exc:
         log.error("upstream error for %s: %r", target_base, exc)
         return JSONResponse({"error": "upstream unavailable"}, status_code=502)
 
-    if resp.status_code in (204, 304):
-        return Response(status_code=resp.status_code)
+    prefix = request.url.path.removesuffix("/" + path.lstrip("/")) if path else ""
+    headers = []
+    for name, value in _end_to_end(resp.headers.raw, _DROP_RESPONSE_HEADERS):
+        if name == b"location":
+            value = _public_location(value.decode("latin-1"), base, prefix).encode("latin-1")
+        headers.append((name, value))
 
-    try:
-        payload = resp.json()
-    except Exception:
-        payload = {"raw": resp.text}
+    # HEAD and 304 describe a body they do not send, so keep the backend's length.
+    if request.method == "HEAD" or resp.status_code == 304:
+        length = resp.headers.get("content-length")
+    elif resp.status_code == 204:
+        length = None
+    else:
+        length = str(len(content))
+    if length is not None:
+        headers.append((b"content-length", length.encode("latin-1")))
 
-    return JSONResponse(payload, status_code=resp.status_code)
+    response = Response(status_code=resp.status_code)
+    response.body = content
+    response.raw_headers = headers
+    return response
 
 
 async def health(_: Request) -> JSONResponse:
