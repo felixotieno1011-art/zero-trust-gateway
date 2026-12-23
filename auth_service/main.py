@@ -3,8 +3,9 @@ import asyncio
 import logging
 import os
 import secrets
+import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 
 import bcrypt
 import redis
@@ -31,7 +32,8 @@ from auth_service.tokens import (
     access_expire_seconds,
     make_access_token,
     make_refresh_token,
-    refresh_expiry_datetime,
+    idle_timeout_seconds,
+    max_session_seconds,
 )
 
 load_dotenv()
@@ -71,16 +73,24 @@ def _internal_error(exc: Exception) -> JSONResponse:
     return _json_error("internal error", 500)
 
 
-def _issue_tokens(conn, user_id: int, email: str, sid: str | None = None) -> dict:
+def _issue_tokens(conn, user_id: int, email: str, sid: str | None = None,
+                  auth_time: int | None = None) -> dict:
+    now = int(time.time())
     sid = sid or secrets.token_urlsafe(16)  # new session on login
-    access = make_access_token(user_id, email, sid)
-    refresh = make_refresh_token(user_id, sid)
-    store_refresh_token(conn, user_id, refresh, refresh_expiry_datetime(), sid)
+    auth_time = auth_time or now
+    left = auth_time + max_session_seconds() - now
+    access_ttl = min(access_expire_seconds(), left)
+    refresh_ttl = min(idle_timeout_seconds(), left)
+
+    access = make_access_token(user_id, email, sid, access_ttl)
+    refresh = make_refresh_token(user_id, sid, auth_time, refresh_ttl)
+    expires_at = datetime.fromtimestamp(now + refresh_ttl, timezone.utc)
+    store_refresh_token(conn, user_id, refresh, expires_at, sid)
     return {
         "access_token": access,
         "refresh_token": refresh,
         "token_type": "bearer",
-        "expires_in": access_expire_seconds(),
+        "expires_in": access_ttl,
     }
 
 
@@ -118,7 +128,7 @@ def _login_tokens(user_id: int, email: str) -> dict:
         return _issue_tokens(conn, user_id, email)
 
 
-def _rotate_refresh(token: str, sub: str, sid: str):
+def _rotate_refresh(token: str, sub: str, sid: str, auth_time: int):
     """Returns (tokens, error_message). Exactly one of them is None."""
     try:
         user_id = int(sub)
@@ -128,7 +138,7 @@ def _rotate_refresh(token: str, sub: str, sid: str):
     with get_conn() as conn:
         conn.run("BEGIN")
         try:
-            result = _rotate_locked(conn, token, user_id, sid)
+            result = _rotate_locked(conn, token, user_id, sid, auth_time)
             conn.run("COMMIT")
         except Exception:
             conn.run("ROLLBACK")
@@ -136,7 +146,7 @@ def _rotate_refresh(token: str, sub: str, sid: str):
     return result
 
 
-def _rotate_locked(conn, token: str, user_id: int, sid: str):
+def _rotate_locked(conn, token: str, user_id: int, sid: str, auth_time: int):
     # The row lock makes rotations for one user run one at a time, so reuse
     # detection always sees a token that an earlier request has just issued.
     user_rows = conn.run("SELECT email FROM users WHERE id = :uid FOR UPDATE", uid=user_id)
@@ -155,7 +165,7 @@ def _rotate_locked(conn, token: str, user_id: int, sid: str):
     if expires_at and expires_at < datetime.now(expires_at.tzinfo):
         return None, "refresh token expired"
 
-    return _issue_tokens(conn, user_id, user_rows[0][0], sid), None
+    return _issue_tokens(conn, user_id, user_rows[0][0], sid, auth_time), None
 
 
 def _logout(token: str) -> bool:
@@ -264,11 +274,12 @@ async def refresh(request: Request) -> JSONResponse:
         return _json_error("invalid token type", 401)
 
     sid = payload.get("sid")
-    if not sid:
+    auth_time = payload.get("auth_time")
+    if not sid or not isinstance(auth_time, int) or time.time() >= auth_time + max_session_seconds():
         return _json_error("session expired, log in again", 401)
 
     try:
-        tokens, error = await run_in_threadpool(_rotate_refresh, token, str(payload.get("sub", "")), sid)
+        tokens, error = await run_in_threadpool(_rotate_refresh, token, str(payload.get("sub", "")), sid, auth_time)
     except redis.RedisError:
         return _json_error("session store unavailable", 503)
     except Exception as exc:

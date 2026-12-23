@@ -58,7 +58,8 @@ services:
       PGUSER: gateway
       REDIS_URL: redis://redis:6379/0
       ACCESS_TOKEN_EXPIRE_MINUTES: "15"
-      REFRESH_TOKEN_EXPIRE_DAYS: "7"
+      SESSION_IDLE_MINUTES: "30"
+      SESSION_MAX_DAYS: "7"
       BCRYPT_ROUNDS: "12"
     networks:
       - app-net
