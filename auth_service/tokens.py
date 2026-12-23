@@ -19,11 +19,12 @@ def _new_jti() -> str:
     return secrets.token_urlsafe(16)
 
 
-def make_access_token(user_id: int, email: str) -> str:
+def make_access_token(user_id: int, email: str, sid: str) -> str:
     return create_token(
         {
             "sub": str(user_id),
             "email": email,
+            "sid": sid,
             "type": "access",
             "jti": _new_jti(),
         },
@@ -32,11 +33,12 @@ def make_access_token(user_id: int, email: str) -> str:
     )
 
 
-def make_refresh_token(user_id: int) -> str:
+def make_refresh_token(user_id: int, sid: str) -> str:
     return create_token(
         {
             "sub": str(user_id),
             "type": "refresh",
+            "sid": sid,
             "jti": _new_jti(),
         },
         load_secret(),

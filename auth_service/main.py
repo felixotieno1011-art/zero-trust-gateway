@@ -2,10 +2,12 @@
 import asyncio
 import logging
 import os
+import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime
 
 import bcrypt
+import redis
 from dotenv import load_dotenv
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -19,11 +21,12 @@ from auth_service.db import (
     init_schema,
     purge_expired_tokens,
     revoke_all_user_tokens,
-    revoke_refresh_token,
+    revoke_session,
     store_refresh_token,
 )
 from auth_service.jwt_utils import load_secret, verify_token
 from auth_service.schemas import ValidationError, validate_login, validate_register
+from auth_service.sessions import is_revoked, revoke_sessions
 from auth_service.tokens import (
     access_expire_seconds,
     make_access_token,
@@ -68,10 +71,11 @@ def _internal_error(exc: Exception) -> JSONResponse:
     return _json_error("internal error", 500)
 
 
-def _issue_tokens(conn, user_id: int, email: str) -> dict:
-    access = make_access_token(user_id, email)
-    refresh = make_refresh_token(user_id)
-    store_refresh_token(conn, user_id, refresh, refresh_expiry_datetime())
+def _issue_tokens(conn, user_id: int, email: str, sid: str | None = None) -> dict:
+    sid = sid or secrets.token_urlsafe(16)  # new session on login
+    access = make_access_token(user_id, email, sid)
+    refresh = make_refresh_token(user_id, sid)
+    store_refresh_token(conn, user_id, refresh, refresh_expiry_datetime(), sid)
     return {
         "access_token": access,
         "refresh_token": refresh,
@@ -114,7 +118,7 @@ def _login_tokens(user_id: int, email: str) -> dict:
         return _issue_tokens(conn, user_id, email)
 
 
-def _rotate_refresh(token: str, sub: str):
+def _rotate_refresh(token: str, sub: str, sid: str):
     """Returns (tokens, error_message). Exactly one of them is None."""
     try:
         user_id = int(sub)
@@ -124,7 +128,7 @@ def _rotate_refresh(token: str, sub: str):
     with get_conn() as conn:
         conn.run("BEGIN")
         try:
-            result = _rotate_locked(conn, token, user_id)
+            result = _rotate_locked(conn, token, user_id, sid)
             conn.run("COMMIT")
         except Exception:
             conn.run("ROLLBACK")
@@ -132,7 +136,7 @@ def _rotate_refresh(token: str, sub: str):
     return result
 
 
-def _rotate_locked(conn, token: str, user_id: int):
+def _rotate_locked(conn, token: str, user_id: int, sid: str):
     # The row lock makes rotations for one user run one at a time, so reuse
     # detection always sees a token that an earlier request has just issued.
     user_rows = conn.run("SELECT email FROM users WHERE id = :uid FOR UPDATE", uid=user_id)
@@ -143,19 +147,39 @@ def _rotate_locked(conn, token: str, user_id: int):
     if not row:
         if REUSE_DETECTION:
             revoked = revoke_all_user_tokens(conn, user_id)
-            log.warning("refresh token reuse: user=%s sessions_revoked=%d", user_id, revoked)
+            revoke_sessions([*revoked, sid])
+            log.warning("refresh token reuse: user=%s sessions_revoked=%d", user_id, len(revoked))
         return None, "refresh token revoked or unknown"
 
     _, expires_at = row
     if expires_at and expires_at < datetime.now(expires_at.tzinfo):
         return None, "refresh token expired"
 
-    return _issue_tokens(conn, user_id, user_rows[0][0]), None
+    return _issue_tokens(conn, user_id, user_rows[0][0], sid), None
 
 
-def _revoke(token: str) -> int:
+def _logout(token: str) -> bool:
+    """End the token's session. False if there is no such session."""
+    try:
+        payload = verify_token(token, load_secret())
+        if payload.get("type") != "refresh":
+            return False
+        user_id, sid = int(payload["sub"]), payload["sid"]
+    except (ValueError, KeyError, TypeError):
+        return False
+
     with get_conn() as conn:
-        return revoke_refresh_token(conn, token)
+        conn.run("BEGIN")
+        try:
+            conn.run("SELECT id FROM users WHERE id = :uid FOR UPDATE", uid=user_id)
+            found = revoke_session(conn, user_id, sid)
+            if found:
+                revoke_sessions([sid])  # if this fails, the delete rolls back
+            conn.run("COMMIT")
+        except Exception:
+            conn.run("ROLLBACK")
+            raise
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -239,8 +263,14 @@ async def refresh(request: Request) -> JSONResponse:
     if payload.get("type") != "refresh":
         return _json_error("invalid token type", 401)
 
+    sid = payload.get("sid")
+    if not sid:
+        return _json_error("session expired, log in again", 401)
+
     try:
-        tokens, error = await run_in_threadpool(_rotate_refresh, token, str(payload.get("sub", "")))
+        tokens, error = await run_in_threadpool(_rotate_refresh, token, str(payload.get("sub", "")), sid)
+    except redis.RedisError:
+        return _json_error("session store unavailable", 503)
     except Exception as exc:
         return _internal_error(exc)
 
@@ -256,11 +286,13 @@ async def logout(request: Request) -> JSONResponse:
         return err
 
     try:
-        deleted = await run_in_threadpool(_revoke, token)
+        found = await run_in_threadpool(_logout, token)
+    except redis.RedisError:
+        return _json_error("session store unavailable", 503)
     except Exception as exc:
         return _internal_error(exc)
 
-    if deleted == 0:
+    if not found:
         return _json_error("refresh token not found", 404)
     return JSONResponse({"status": "logged out"}, status_code=200)
 
@@ -281,6 +313,13 @@ async def me(request: Request) -> JSONResponse:
 
     if payload.get("type") != "access":
         return _json_error("invalid token type", 401)
+
+    sid = payload.get("sid")
+    try:
+        if not sid or await run_in_threadpool(is_revoked, sid):
+            return _json_error("session revoked", 401)
+    except redis.RedisError:
+        return _json_error("session store unavailable", 503)
 
     try:
         return JSONResponse({"id": int(payload["sub"]), "email": payload.get("email")})
