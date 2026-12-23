@@ -12,6 +12,7 @@ verification (the rate-limit middleware runs earlier).
 """
 from pathlib import Path
 
+import redis
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
@@ -22,6 +23,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from auth_service.jwt_utils import load_secret, verify_token
+from auth_service.sessions import is_revoked
 from gateway.middleware.rate_limit import USER_LIMIT, check_and_record
 
 
@@ -90,6 +92,13 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
         sub = payload.get("sub")
         if not sub:
             return JSONResponse({"error": "invalid token"}, status_code=401)
+
+        sid = payload.get("sid")
+        try:
+            if not sid or await run_in_threadpool(is_revoked, sid):
+                return JSONResponse({"error": "session revoked"}, status_code=401)
+        except redis.RedisError:
+            return JSONResponse({"error": "session store unavailable"}, status_code=503)
 
         user_id = str(sub)
         user_email = str(payload.get("email", ""))

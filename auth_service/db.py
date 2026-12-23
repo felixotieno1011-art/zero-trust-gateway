@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id ON refresh_tokens(user_id);
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens(expires_at);
+ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS sid TEXT;
 """
 
 
@@ -74,12 +75,13 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def store_refresh_token(conn, user_id: int, token: str, expires_at) -> None:
+def store_refresh_token(conn, user_id: int, token: str, expires_at, sid: str) -> None:
     conn.run(
-        "INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES (:uid, :tok, :exp)",
+        "INSERT INTO refresh_tokens (user_id, token, expires_at, sid) VALUES (:uid, :tok, :exp, :sid)",
         uid=user_id,
         tok=_digest(token),
         exp=expires_at,
+        sid=sid,
     )
 
 
@@ -93,21 +95,22 @@ def consume_refresh_token(conn, token: str):
     return rows[0] if rows else None
 
 
-def revoke_refresh_token(conn, token: str) -> int:
-    """Delete a refresh token. Returns number of rows affected."""
+def revoke_session(conn, user_id: int, sid: str) -> bool:
     rows = conn.run(
-        "DELETE FROM refresh_tokens WHERE token = :tok RETURNING id",
-        tok=_digest(token),
+        "DELETE FROM refresh_tokens WHERE user_id = :uid AND sid = :sid RETURNING id",
+        uid=user_id,
+        sid=sid,
     )
-    return len(rows)
+    return bool(rows)
 
 
-def revoke_all_user_tokens(conn, user_id: int) -> int:
+def revoke_all_user_tokens(conn, user_id: int) -> list:
+    """Delete every refresh token for a user. Returns their session IDs."""
     rows = conn.run(
-        "DELETE FROM refresh_tokens WHERE user_id = :uid RETURNING id",
+        "DELETE FROM refresh_tokens WHERE user_id = :uid RETURNING sid",
         uid=user_id,
     )
-    return len(rows)
+    return [row[0] for row in rows]
 
 
 def purge_expired_tokens(conn) -> int:
