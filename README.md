@@ -4,118 +4,72 @@
 
 # Zero-Trust Identity & API Security Gateway
 
-A reverse proxy that puts JWT authentication, a Web Application Firewall (WAF),
-Redis-backed rate limiting, request size limits and a structured audit log in
-front of your backend services.
+A reverse proxy that adds JWT authentication, a Web Application Firewall (WAF),
+Redis-backed rate limiting and an access log in front of backend services.
 
-> **Status:** a learning/portfolio project with a real test suite and CI, not a
-> production-hardened product. See [Known limitations](#known-limitations).
+> A learning/portfolio project with tests and CI, not a production-hardened product.
 
-## What it does
+## Behaviour
 
-Every request passes through these layers, outermost first:
-Backends never see the internet. They only receive requests the gateway has
-approved, carrying `X-User-Id` / `X-User-Email` derived from a verified token.
-
-| Client sends... | What happens |
+| Situation | Result |
 |---|---|
-| Too many login attempts | `429 Too Many Requests` (login: 5/min per IP) |
-| `' OR '1'='1` in a query string | `403 request blocked by WAF` |
-| No JWT | `401 missing bearer token` |
-| A valid JWT | Verified, identity injected, forwarded to the backend |
-| A body over 1 MiB | `413 request body too large` |
-| A refresh token reused after rotation | `401`, and **all** of that user's sessions are revoked |
-| A spoofed `X-User-Id` header | Stripped; the backend sees only the verified identity |
+| No access token on a protected route | 401 |
+| Logged-out or revoked session | 401 |
+| More than 5 login attempts per minute from one IP | 429 |
+| More than 5 failed logins for one account in 15 minutes | 429 |
+| Attack pattern detected by the WAF | 403 |
+| Body not UTF-8, invalid JSON, or nested more than 32 levels | 400 |
+| Body over 64 KB | 413 |
+| Rotated refresh token used again | 401, and all of that user's sessions end |
+
+Sessions end after 30 minutes without a refresh, and 7 days after login.
+Refresh only while the user is active.
+
+Backends receive identity signed by the gateway (Ed25519) and reject unsigned requests.
 
 ## Quick start (Docker)
 
-Requires Docker with Compose v2.
-
-```bash
+~~bash
 git clone https://github.com/felixotieno1011-art/zero-trust-gateway.git
 cd zero-trust-gateway
-
-# a JWT secret (32+ chars) and a database password
-cat > .env <<EOF2
+cat > .env <<ENV
 JWT_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')
 POSTGRES_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(16))')
-EOF2
-
-docker compose up -d --build
-sleep 15
+ENV
+docker compose build
+docker compose run --rm --no-deps -T gateway python -m auth_service.identity >> .env
+docker compose up -d
 curl http://localhost:8080/health
-cat > README.md <<'EOF'
-[![CI](https://github.com/felixotieno1011-art/zero-trust-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/felixotieno1011-art/zero-trust-gateway/actions/workflows/ci.yml)
-[![Security Scan](https://github.com/felixotieno1011-art/zero-trust-gateway/actions/workflows/security.yml/badge.svg)](https://github.com/felixotieno1011-art/zero-trust-gateway/actions/workflows/security.yml)
-![License](https://img.shields.io/badge/license-MIT-blue)
+~~
 
-# Zero-Trust Identity & API Security Gateway
+## Settings
 
-A reverse proxy that puts JWT authentication, a Web Application Firewall (WAF),
-Redis-backed rate limiting, request size limits and a structured audit log in
-front of your backend services.
-
-> **Status:** a learning/portfolio project with a real test suite and CI, not a
-> production-hardened product. See [Known limitations](#known-limitations).
-
-## What it does
-
-Every request passes through these layers, outermost first:
-Backends never see the internet. They only receive requests the gateway has
-approved, carrying `X-User-Id` / `X-User-Email` derived from a verified token.
-
-| Client sends... | What happens |
+| Variable | Default |
 |---|---|
-| Too many login attempts | `429 Too Many Requests` (login: 5/min per IP) |
-| `' OR '1'='1` in a query string | `403 request blocked by WAF` |
-| No JWT | `401 missing bearer token` |
-| A valid JWT | Verified, identity injected, forwarded to the backend |
-| A body over 1 MiB | `413 request body too large` |
-| A refresh token reused after rotation | `401`, and **all** of that user's sessions are revoked |
-| A spoofed `X-User-Id` header | Stripped; the backend sees only the verified identity |
+| ACCESS_TOKEN_EXPIRE_MINUTES | 15 |
+| SESSION_IDLE_MINUTES | 30 |
+| SESSION_MAX_DAYS | 7 |
+| LOGIN_MAX_FAILURES | 5 |
+| LOGIN_WINDOW_SECONDS | 900 |
+| RATE_LIMIT_IP_PER_MIN | 100 |
+| RATE_LIMIT_USER_PER_MIN | 300 |
+| MAX_BODY_BYTES | 1048576 |
+| WAF_MAX_INSPECT_BYTES | 65536 |
+| TRUSTED_PROXIES | empty |
 
-## Quick start (Docker)
+With Docker Compose, set these under the service's environment in docker-compose.yml.
 
-Requires Docker with Compose v2.
+## Tests
 
-```bash
-git clone https://github.com/felixotieno1011-art/zero-trust-gateway.git
-cd zero-trust-gateway
+Tests need their own Postgres and Redis, because they wipe data.
 
-# a JWT secret (32+ chars) and a database password
-cat > .env <<EOF2
-JWT_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')
-POSTGRES_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(16))')
-EOF2
+~~bash
+docker run -d --name zt-pg -e POSTGRES_PASSWORD=postgres -p 55432:5432 postgres:16-alpine
+docker run -d --name zt-redis -p 6390:6379 redis:7-alpine
+pip install -r requirements-dev.txt
+bash run_tests.sh
+~~
 
-docker compose up -d --build
-sleep 15
-curl http://localhost:8080/health
+## More
 
-python3 - <<'EOF'
-import re
-s = open("README.md", encoding="utf-8").read()
-m = re.search(r"## Progress Log\n(.*?)\n## Documentation\n", s, re.S)
-assert m, "Could not find '## Progress Log' ... '## Documentation' in README.md. Nothing written."
-log = m.group(1)
-
-dup = ("### Day 4 — WAF + Lifecycle Fixes ✅\n"
-       "- [x] WAF middleware with 10 SQLi + 8 XSS rules\n"
-       "- [x] Score-based detection, double URL-decode\n"
-       "- [x] WAF runs before auth (blocks without a valid token)\n")
-assert dup in log, "Duplicate Day 4 block not found as expected. Nothing written."
-log = log.replace(dup, "### Day 4 (continued) — Lifecycle fixes ✅\n")
-
-log = log.rstrip() + """
-
-### Day 9 — Docs and dependency updates ✅
-- [x] README restructured: try-it walkthrough, configuration table, known limitations
-- [x] SECURITY.md, docs/api.md and docs/architecture.md brought in line with the code
-- [x] Dependabot pull requests reviewed and merged (httpx, uvicorn, bcrypt, redis, actions)
-"""
-
-header = ("# Progress Log\n\n"
-          "Development diary, oldest first. Test counts and rule counts are as of each day and "
-          "are not kept up to date; see the README and SECURITY.md for the current state.\n")
-open("docs/progress-log.md", "w", encoding="utf-8").write(header + log)
-print("wrote docs/progress-log.md")
+See [SECURITY.md](SECURITY.md) for the security model and known limitations.
