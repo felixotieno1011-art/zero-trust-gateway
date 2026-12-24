@@ -12,6 +12,7 @@ TRUSTED_PROXIES (comma-separated IPs/CIDRs). Otherwise the socket peer is used,
 so clients cannot dodge limits by spoofing the header.
 """
 import ipaddress
+import logging
 import os
 import secrets
 import time
@@ -25,6 +26,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+
+
+log = logging.getLogger("gateway.rate_limit")
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +105,8 @@ def check_and_record(key: str, limit: int, window_seconds: int) -> tuple[bool, i
             r.zrem(key, member)  # don't let rejected requests extend the block
             return False, 0, window_seconds
         return True, max(0, limit - count), window_seconds
-    except redis.RedisError:
+    except redis.RedisError as exc:
+        log.error("rate limiting disabled, Redis error: %r", exc)
         return True, limit, window_seconds
 
 

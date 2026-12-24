@@ -132,7 +132,7 @@ def test_different_ips_have_separate_buckets(gateway_client):
     # IP B should still work (fresh bucket)
     r_b = gateway_client.post(
         "/auth/login",
-        json={"email": "x@example.com", "password": "wrong"},
+        json={"email": "y@example.com", "password": "wrong"},
         headers={"X-Forwarded-For": "10.0.0.2"},
     )
     assert r_b.status_code == 401, "IP B should not be affected by IP A's limit"
