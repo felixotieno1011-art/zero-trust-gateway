@@ -5,3 +5,4 @@ pg8000==1.31.8
 python-dotenv==1.2.4
 httpx==0.29.0
 bcrypt==5.1.0
+cryptography==50.0.2

@@ -254,3 +254,10 @@ def flush_redis_counters():
     _flush()
     yield
     _flush()
+
+
+# Throwaway signing keys for the test run, inherited by the spawned services
+if not os.getenv("GATEWAY_SIGNING_KEY"):
+    from auth_service.identity import generate_keys
+
+    os.environ["GATEWAY_SIGNING_KEY"], os.environ["GATEWAY_PUBLIC_KEY"] = generate_keys()

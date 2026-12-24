@@ -81,6 +81,7 @@ services:
     command: ["python", "-m", "uvicorn", "mock_service_a.main:app", "--host", "0.0.0.0", "--port", "9001"]
     environment:
       PORT: "9001"
+      GATEWAY_PUBLIC_KEY: ${GATEWAY_PUBLIC_KEY}
     networks:
       - app-net
 
@@ -92,6 +93,7 @@ services:
     command: ["python", "-m", "uvicorn", "mock_service_b.main:app", "--host", "0.0.0.0", "--port", "9002"]
     environment:
       PORT: "9002"
+      GATEWAY_PUBLIC_KEY: ${GATEWAY_PUBLIC_KEY}
     networks:
       - app-net
 
@@ -103,6 +105,7 @@ services:
     command: ["python", "-m", "uvicorn", "gateway.main:app", "--host", "0.0.0.0", "--port", "8080"]
     environment:
       PORT: "8080"
+      GATEWAY_SIGNING_KEY: ${GATEWAY_SIGNING_KEY}
       AUTH_SERVICE_URL: http://auth_service:8001
       MOCK_A_URL: http://mock_service_a:9001
       MOCK_B_URL: http://mock_service_b:9002
