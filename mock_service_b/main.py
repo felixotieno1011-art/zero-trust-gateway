@@ -1,4 +1,5 @@
 """Mock backend service B."""
+from auth_service.identity import IdentityMiddleware
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -35,3 +36,4 @@ app = Starlette(routes=[
     Route("/hello", hello, methods=["GET"]),
     Route("/info", info, methods=["GET"]),
 ])
+app.add_middleware(IdentityMiddleware, audience="service-b")

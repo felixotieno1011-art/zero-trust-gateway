@@ -102,6 +102,7 @@ jobs:
           JWT_SECRET=$(python -c 'import secrets; print(secrets.token_urlsafe(48))')
           POSTGRES_PASSWORD=test_password
           EOF
+          docker compose run --rm --no-deps -T gateway python -m auth_service.identity >> .env
 
       - name: Start stack
         run: docker compose up -d

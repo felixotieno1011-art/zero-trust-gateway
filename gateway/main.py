@@ -23,6 +23,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from auth_service import identity
 from auth_service.jwt_utils import load_secret
 from gateway.middleware.access_log import AccessLogMiddleware
 from gateway.middleware.auth import JWTAuthMiddleware
@@ -41,7 +42,7 @@ _HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade",
 }
-_DROP_REQUEST_HEADERS = _HOP_BY_HOP | {"host", "content-length", "accept-encoding"}
+_DROP_REQUEST_HEADERS = _HOP_BY_HOP | {"host", "content-length", "accept-encoding", identity.HEADER}
 # The gateway's own server sets date and server
 _DROP_RESPONSE_HEADERS = _HOP_BY_HOP | {"content-length", "date", "server"}
 _BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
@@ -89,7 +90,8 @@ def _public_location(value: str, base: str, prefix: str) -> str:
     return value
 
 
-async def _proxy(request: Request, target_base: str, path: str) -> Response:
+async def _proxy(request: Request, target_base: str, path: str,
+                 audience: str | None = None) -> Response:
     # `path` arrives URL-decoded. Refuse dot-segments and re-encode the rest so
     # %3F / %2e%2e can't change the upstream query or escape the backend's root.
     segments = path.lstrip("/").split("/")
@@ -105,6 +107,10 @@ async def _proxy(request: Request, target_base: str, path: str) -> Response:
     # Bytes pass through untouched, so only offer encodings the caller accepts.
     accept = request.headers.get("accept-encoding", "identity")
     forward_headers.append((b"accept-encoding", accept.encode("latin-1")))
+
+    if audience:
+        token = identity.sign(request.state.user_id, request.state.user_email, audience)
+        forward_headers.append((identity.HEADER.encode(), token.encode()))
 
     body = await request.body() if request.method in _BODY_METHODS else None
 
@@ -156,11 +162,11 @@ async def me_route(request: Request) -> Response:
 
 
 async def service_a_route(request: Request) -> Response:
-    return await _proxy(request, MOCK_A_URL, request.path_params.get("path", ""))
+    return await _proxy(request, MOCK_A_URL, request.path_params.get("path", ""), "service-a")
 
 
 async def service_b_route(request: Request) -> Response:
-    return await _proxy(request, MOCK_B_URL, request.path_params.get("path", ""))
+    return await _proxy(request, MOCK_B_URL, request.path_params.get("path", ""), "service-b")
 
 
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -177,6 +183,7 @@ routes = [
 @asynccontextmanager
 async def lifespan(app: Starlette):
     load_secret()  # fail fast if JWT_SECRET is missing/short
+    identity.load_private_key()
     yield
     global _client
     if _client is not None:
